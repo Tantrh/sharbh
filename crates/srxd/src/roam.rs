@@ -3766,7 +3766,13 @@ mod roam_daemon_tests {
             place_id: Some(sess_id.clone()),
             limit: 10,
         })?;
-        assert_eq!(beta_hits.hits.len(), 1);
+        // The reply of a live local model can repeat the word, so count only the user message.
+        let user_beta_hits = beta_hits
+            .hits
+            .iter()
+            .filter(|h| h.sender_label == "user")
+            .count();
+        assert_eq!(user_beta_hits, 1);
 
         let steps_before = rt.handle_roam_steps_info(&RoamStepsInfoReq {
             session_id: sess_id.clone(),
