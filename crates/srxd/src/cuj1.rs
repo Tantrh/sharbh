@@ -914,7 +914,7 @@ fn state() -> &'static Mutex<Cuj1State> {
     })
 }
 
-fn cuj1_dir(state_dir: &Path, session_id: &str) -> PathBuf {
+pub(crate) fn cuj1_dir(state_dir: &Path, session_id: &str) -> PathBuf {
     state_dir.join("cuj1").join(session_id)
 }
 
@@ -939,7 +939,7 @@ fn read_utf8_capped(path: &Path, max_bytes: u64, label: &str) -> Result<String, 
     String::from_utf8(raw).map_err(|e| DaemonError::Io(e.to_string()))
 }
 
-fn write_flag(path: &Path, body: &str) -> Result<(), DaemonError> {
+pub(crate) fn write_flag(path: &Path, body: &str) -> Result<(), DaemonError> {
     write_regular_atomic(path, body.as_bytes(), "cuj1 flag")
 }
 

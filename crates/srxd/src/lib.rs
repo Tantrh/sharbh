@@ -1977,6 +1977,11 @@ impl DaemonRuntime {
             liveness_cache: Mutex::new(LivenessCache::default()),
             restore_keys: restore::os_restore_keys(),
         };
+        // #2222: fail turns the previous daemon did not finish (bucket still
+        // `active`) and restore each stored question, while this daemon holds the
+        // exclusive state-dir lock. This runs first, so that no later start step
+        // can take the place of the question in the chat.
+        runtime.recover_interrupted_turns();
         cuj1::reap_worktree_leases(&runtime);
         twin::reap_stale_runtime_twins(&runtime);
         let init_spec_frozen = runtime

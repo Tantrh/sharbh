@@ -38,6 +38,8 @@ const MAX_CHAT_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_STATE_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum persisted OpenCode chat CAS payload size (`4 MiB`).
 const MAX_CHAT_CAS_BYTES: u64 = 4 * 1024 * 1024;
+
+const MAX_CUJ1_PENDING_RECORD_BYTES: u64 = 64 * 1024;
 /// Maximum diff comment body (`16 KiB`).
 const MAX_DIFF_COMMENT_BYTES: usize = 16 * 1024;
 /// Maximum pinned sessions per workspace.
@@ -92,6 +94,25 @@ pub(crate) struct StoredNodePayload {
     pub(crate) reasoning: Option<String>,
 }
 
+/// Plain first words of a daemon-recovery note. Start-up reads it to avoid adding
+/// the note twice. It is plain user text, not an internal marker.
+const INTERRUPTED_NOTE_PREFIX: &str = "This turn stopped because the srxd service ended";
+
+/// Write-ahead record of a chat turn's question. srxd writes it just before the
+/// agent starts and removes it when the two nodes are stored. It keeps only the
+/// chat-CAS digest of the prompt, never the text, so it adds no new copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingTurnRecord {
+    v: u8,
+    turn_id: String,
+    created_ns: i64,
+    user_turn_index: u32,
+    #[serde(default)]
+    parent_nid: String,
+    user_cas: String,
+    inbox_id: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PushDeviceEntry {
     device_id: String,
@@ -119,6 +140,21 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn parse_hex16(raw: &str) -> Option<[u8; 16]> {
+    if raw.is_empty() {
+        return None;
+    }
+    hex_decode(raw)
+        .ok()
+        .and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok())
+}
+
+fn parse_hex32(raw: &str) -> Option<[u8; 32]> {
+    hex_decode(raw)
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
 }
 
 fn hex_decode(raw: &str) -> Result<Vec<u8>, DaemonError> {
@@ -616,6 +652,213 @@ pub(crate) fn validate_pool_text(
 impl DaemonRuntime {
     fn chat_cas_dir(&self) -> PathBuf {
         self.config.state_dir.join("chat-cas")
+    }
+
+    fn pending_turn_record_path(&self, session_id: &str) -> PathBuf {
+        crate::cuj1::cuj1_dir(&self.config.state_dir, session_id).join("pending-turn.json")
+    }
+
+    /// Writes the write-ahead record for a turn. Best-effort: a failure here must
+    /// not change a normal turn, so the caller ignores the result.
+    fn write_pending_turn_record(&self, session_id: &str, rec: &PendingTurnRecord) {
+        let Ok(raw) = serde_json::to_vec(rec) else {
+            return;
+        };
+        let _ = write_atomic_0600_nofollow(&self.pending_turn_record_path(session_id), &raw);
+    }
+
+    fn remove_pending_turn_record(&self, session_id: &str) {
+        let _ = srx_sys::remove_regular_file_nofollow(
+            &self.pending_turn_record_path(session_id),
+            "cuj1 pending-turn record",
+        );
+    }
+
+    fn read_pending_turn_record(&self, path: &Path) -> Option<PendingTurnRecord> {
+        let raw = read_regular_nofollow_capped(path, MAX_CUJ1_PENDING_RECORD_BYTES).ok()??;
+        serde_json::from_slice::<PendingTurnRecord>(&raw)
+            .ok()
+            .filter(|r| r.v == 1)
+    }
+
+    /// At daemon start, before `reap_worktree_leases`, each chat turn
+    /// whose bucket still reads `active` belongs to a turn that the previous daemon
+    /// did not finish. The exclusive daemon lock (`DaemonError::AlreadyRunning`)
+    /// stops a second daemon from sharing this state dir, so a running turn is never
+    /// reset here. Restore the user node from the record, add one plain note, set
+    /// the bucket to `failed`, and drop the record.
+    pub(crate) fn recover_interrupted_turns(&self) {
+        let root = self.config.state_dir.join("cuj1");
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let record_path = dir.join("pending-turn.json");
+            let active = crate::cuj1::session_action_bucket(&self.config.state_dir, &name, false)
+                == "active";
+            if !active {
+                // A turn that ended normally; clear any record left by a crash
+                // between storing the nodes and removing the record.
+                if std::fs::symlink_metadata(&record_path).is_ok() {
+                    let _ = srx_sys::remove_regular_file_nofollow(
+                        &record_path,
+                        "cuj1 pending-turn record",
+                    );
+                }
+                continue;
+            }
+            self.recover_one_interrupted_turn(&name, &dir, &record_path);
+        }
+    }
+
+    fn recover_one_interrupted_turn(&self, name: &str, dir: &Path, record_path: &Path) {
+        let fail_bucket = || {
+            let _ = crate::cuj1::write_flag(&dir.join("bucket"), "failed");
+        };
+        let drop_record = || {
+            let _ = srx_sys::remove_regular_file_nofollow(record_path, "cuj1 pending-turn record");
+        };
+        let Ok(sid) = parse_uuid16(name, "session_id") else {
+            // A `/btw` or other non-session dir: fail the bucket, drop the record.
+            fail_bucket();
+            drop_record();
+            return;
+        };
+        let session_exists = self
+            .kernel_db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_chat_session(sid).ok().flatten())
+            .is_some();
+        if !session_exists {
+            fail_bucket();
+            drop_record();
+            return;
+        }
+        let Some(nodes) = self
+            .kernel_db
+            .lock()
+            .ok()
+            .and_then(|db| db.list_session_nodes(sid).ok())
+        else {
+            fail_bucket();
+            drop_record();
+            return;
+        };
+        let record = self.read_pending_turn_record(record_path);
+        let now_ns = SystemClock.now_ns();
+        let tainted = self.chat_session_web_tainted(name);
+        let (user_rank, note_rank) = if tainted {
+            (
+                TrustRank::UntrustedExternal as u8,
+                TrustRank::UntrustedExternal as u8,
+            )
+        } else {
+            (3u8, 2u8)
+        };
+
+        // Idempotent across a crash during recovery: if the last node is already a
+        // recovery note, an earlier pass added it.
+        let note_present = nodes.last().is_some_and(|n| {
+            self.read_chat_cas(&n.payload_cas)
+                .content
+                .starts_with(INTERRUPTED_NOTE_PREFIX)
+        });
+
+        let mut note_text = "This turn stopped because the srxd service ended before it finished. Send your message again to continue.".to_owned();
+        let mut note_parent = nodes.last().map(|n| n.node_id);
+        let mut note_turn_index = nodes.last().map_or(0, |n| n.turn_index.saturating_add(1));
+
+        if let Some(rec) = record.as_ref() {
+            let rec_parent = parse_hex16(&rec.parent_nid);
+            if let Some(cas) = parse_hex32(&rec.user_cas) {
+                // A slot number alone can be reused by undo, redo, compaction or a
+                // branch, so match the parent node id and the CAS digest too.
+                let matched = nodes.iter().find(|n| {
+                    n.payload_cas == cas
+                        && n.parent_node_id == rec_parent
+                        && n.turn_index == rec.user_turn_index
+                });
+                if let Some(m) = matched {
+                    note_parent = Some(m.node_id);
+                    note_turn_index = rec.user_turn_index.saturating_add(1);
+                    note_text = "This turn stopped because the srxd service ended before it finished. Your message is kept above. Send it again to continue.".to_owned();
+                } else if nodes.iter().any(|n| n.turn_index == rec.user_turn_index) {
+                    // The slot holds a different turn now; do not guess. Note only.
+                } else {
+                    let payload = self.read_chat_cas(&cas);
+                    if payload.role == "user" && payload.content != "[cas-payload-unavailable]" {
+                        if let Ok(db) = self.kernel_db.lock() {
+                            let user_nid = *uuid::Uuid::now_v7().as_bytes();
+                            if db
+                                .append_session_node(
+                                    user_nid,
+                                    sid,
+                                    rec_parent,
+                                    rec.user_turn_index,
+                                    user_rank,
+                                    tainted,
+                                    cas,
+                                    now_ns,
+                                )
+                                .is_ok()
+                            {
+                                note_parent = Some(user_nid);
+                                note_turn_index = rec.user_turn_index.saturating_add(1);
+                                note_text = "This turn stopped because the srxd service ended before it finished. Your message is kept above. Send it again to continue.".to_owned();
+                            }
+                        }
+                    } else {
+                        // The prompt text could not be read back from the store.
+                        note_text = "This turn stopped because the srxd service ended before it finished. srxd could not read your message back, so send it again.".to_owned();
+                    }
+                }
+            }
+        }
+
+        if !note_present
+            && let Ok(cas) = self.write_chat_cas(&StoredNodePayload {
+                role: "system".to_owned(),
+                content: note_text,
+                model_id: None,
+                reasoning: None,
+            })
+            && let Ok(db) = self.kernel_db.lock()
+        {
+            let note_nid = *uuid::Uuid::now_v7().as_bytes();
+            let _ = db.append_session_node(
+                note_nid,
+                sid,
+                note_parent,
+                note_turn_index,
+                note_rank,
+                tainted,
+                cas,
+                now_ns.saturating_add(1),
+            );
+        }
+
+        // Mark only this turn's inbox entry consumed, never another, so the user's
+        // other queued messages stay visible.
+        if let Some(rec) = record.as_ref()
+            && rec.inbox_id > 0
+            && let Ok(db) = self.kernel_db.lock()
+        {
+            let _ = db.mark_session_inbox_delivered(sid, rec.inbox_id);
+        }
+
+        fail_bucket();
+        drop_record();
     }
 
     fn write_chat_cas(&self, payload: &StoredNodePayload) -> Result<[u8; 32], DaemonError> {
@@ -1594,6 +1837,22 @@ impl DaemonRuntime {
 
         let asst_turn = next_turn.saturating_add(1);
         let turn_id = format!("turn-{asst_turn}");
+        // #2222: write-ahead the turn's question (CAS digest only) just before the
+        // agent starts, so a crash during the turn can restore it at start-up. It is
+        // removed below once both nodes are stored. Best-effort: a normal turn is
+        // unchanged if this write fails.
+        self.write_pending_turn_record(
+            &req.session_id,
+            &PendingTurnRecord {
+                v: 1,
+                turn_id: turn_id.clone(),
+                created_ns: now_ns,
+                user_turn_index: next_turn,
+                parent_nid: parent_nid.map(|p| hex_encode(&p)).unwrap_or_default(),
+                user_cas: hex_encode(&user_cas),
+                inbox_id,
+            },
+        );
         let live = self.cuj1_run_live_turn(
             &req.session_id,
             &turn_prompt,
@@ -1676,6 +1935,9 @@ impl DaemonRuntime {
                 }
             }
         }
+        // #2222: both nodes are stored, so the question is safe. Drop the record.
+        // An early error above leaves it in place for start-up recovery.
+        self.remove_pending_turn_record(&req.session_id);
 
         self.append_oc_audit(
             "srxd:chat",
@@ -4420,6 +4682,368 @@ mod tests {
             attachments: Vec::new(),
             btw: false,
         })?;
+        Ok(())
+    }
+
+    // ---- #2222: interrupted-turn recovery ----
+
+    fn oc2222_dirs(label: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let tmp =
+            std::env::temp_dir().join(format!("srxd-oc-2222-{label}-{}", uuid::Uuid::now_v7()));
+        let ws = tmp.join("ws");
+        let st = tmp.join("state");
+        fs::create_dir_all(&ws).ok();
+        (tmp, ws, st)
+    }
+
+    /// Writes the user prompt into the chat CAS, enqueues one inbox item, writes the
+    /// pending-turn record, and sets the bucket to `active`, as a crashed turn leaves it.
+    fn setup_interrupted_turn(
+        rt: &DaemonRuntime,
+        st: &std::path::Path,
+        session_id: &str,
+        question: &str,
+        user_turn_index: u32,
+        parent_nid: Option<[u8; 16]>,
+    ) -> Result<(i64, [u8; 32]), DaemonError> {
+        let user_cas = rt.write_chat_cas(&StoredNodePayload {
+            role: "user".to_owned(),
+            content: question.to_owned(),
+            model_id: None,
+            reasoning: None,
+        })?;
+        let sid = parse_uuid16(session_id, "session_id")?;
+        let now = SystemClock.now_ns();
+        let inbox_id = {
+            let db = rt
+                .kernel_db
+                .lock()
+                .map_err(|_| DaemonError::Store("kernel_db lock".to_owned()))?;
+            db.enqueue_session_inbox(sid, "queue", "{\"prompt\":\"x\"}", 3, now)
+                .map_err(|e| DaemonError::Store(e.to_string()))?
+        };
+        rt.write_pending_turn_record(
+            session_id,
+            &PendingTurnRecord {
+                v: 1,
+                turn_id: format!("turn-{}", user_turn_index.saturating_add(1)),
+                created_ns: now,
+                user_turn_index,
+                parent_nid: parent_nid.map(|p| hex_encode(&p)).unwrap_or_default(),
+                user_cas: hex_encode(&user_cas),
+                inbox_id,
+            },
+        );
+        crate::cuj1::write_flag(
+            &crate::cuj1::cuj1_dir(st, session_id).join("bucket"),
+            "active",
+        )?;
+        Ok((inbox_id, user_cas))
+    }
+
+    fn oc2222_nodes(
+        rt: &DaemonRuntime,
+        sid: [u8; 16],
+    ) -> Result<Vec<SessionNodeRow>, Box<dyn std::error::Error>> {
+        let db = rt.kernel_db.lock().map_err(|_| "kernel_db lock")?;
+        Ok(db.list_session_nodes(sid)?)
+    }
+
+    #[test]
+    fn recover_restores_the_question_adds_a_note_fails_the_bucket_and_consumes_only_that_inbox()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tmp, ws, st) = oc2222_dirs("happy");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let sess = rt.handle_chat_session_create(&ChatSessionCreateReq::default())?;
+        let sid = parse_uuid16(&sess.session_id, "session_id")?;
+
+        // A second queued message the user is waiting on; it must survive untouched.
+        let other_inbox = {
+            let db = rt.kernel_db.lock().map_err(|_| "kernel_db lock")?;
+            db.enqueue_session_inbox(
+                sid,
+                "queue",
+                "{\"prompt\":\"later\"}",
+                3,
+                SystemClock.now_ns(),
+            )?
+        };
+
+        let (turn_inbox, _) =
+            setup_interrupted_turn(&rt, &st, &sess.session_id, "what is 2+2", 0, None)?;
+        assert_ne!(turn_inbox, other_inbox);
+
+        rt.recover_interrupted_turns();
+
+        assert_eq!(
+            crate::cuj1::session_action_bucket(&st, &sess.session_id, false),
+            "failed"
+        );
+        let nodes = oc2222_nodes(&rt, sid)?;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt.read_chat_cas(&n.payload_cas).content == "what is 2+2")
+                .count(),
+            1,
+            "the stored question must appear exactly once"
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt
+                    .read_chat_cas(&n.payload_cas)
+                    .content
+                    .starts_with(INTERRUPTED_NOTE_PREFIX))
+                .count(),
+            1,
+            "exactly one interrupted note"
+        );
+        // Only this turn's inbox entry is consumed; the other queued message stays.
+        let inbox = {
+            let db = rt.kernel_db.lock().map_err(|_| "kernel_db lock")?;
+            db.list_session_inbox(sid, true)?
+        };
+        let turn_row = inbox.iter().find(|r| r.inbox_id == turn_inbox);
+        let other_row = inbox.iter().find(|r| r.inbox_id == other_inbox);
+        assert!(turn_row.is_some_and(|r| r.consumed), "turn inbox consumed");
+        assert!(other_row.is_some_and(|r| !r.consumed), "other inbox kept");
+        assert!(
+            !crate::cuj1::cuj1_dir(&st, &sess.session_id)
+                .join("pending-turn.json")
+                .exists(),
+            "record removed"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_is_idempotent_across_a_second_crash() -> Result<(), Box<dyn std::error::Error>> {
+        let (tmp, ws, st) = oc2222_dirs("idem");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let sess = rt.handle_chat_session_create(&ChatSessionCreateReq::default())?;
+        let sid = parse_uuid16(&sess.session_id, "session_id")?;
+
+        let (_, user_cas) =
+            setup_interrupted_turn(&rt, &st, &sess.session_id, "hello again", 0, None)?;
+        rt.recover_interrupted_turns();
+
+        // Re-arm the same record and active bucket: a crash after the nodes were
+        // stored but before the record was removed (and then a second crash).
+        let now = SystemClock.now_ns();
+        rt.write_pending_turn_record(
+            &sess.session_id,
+            &PendingTurnRecord {
+                v: 1,
+                turn_id: "turn-1".to_owned(),
+                created_ns: now,
+                user_turn_index: 0,
+                parent_nid: String::new(),
+                user_cas: hex_encode(&user_cas),
+                inbox_id: 0,
+            },
+        );
+        crate::cuj1::write_flag(
+            &crate::cuj1::cuj1_dir(&st, &sess.session_id).join("bucket"),
+            "active",
+        )?;
+        rt.recover_interrupted_turns();
+
+        let nodes = oc2222_nodes(&rt, sid)?;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt.read_chat_cas(&n.payload_cas).content == "hello again")
+                .count(),
+            1,
+            "the question must not be stored twice"
+        );
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt
+                    .read_chat_cas(&n.payload_cas)
+                    .content
+                    .starts_with(INTERRUPTED_NOTE_PREFIX))
+                .count(),
+            1,
+            "the note must not be added twice"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_with_a_damaged_record_fails_the_bucket_and_adds_only_a_note()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tmp, ws, st) = oc2222_dirs("damaged");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let sess = rt.handle_chat_session_create(&ChatSessionCreateReq::default())?;
+        let sid = parse_uuid16(&sess.session_id, "session_id")?;
+
+        let dir = crate::cuj1::cuj1_dir(&st, &sess.session_id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("pending-turn.json"), b"{ this is not valid json ")?;
+        crate::cuj1::write_flag(&dir.join("bucket"), "active")?;
+
+        rt.recover_interrupted_turns(); // must not panic
+
+        assert_eq!(
+            crate::cuj1::session_action_bucket(&st, &sess.session_id, false),
+            "failed"
+        );
+        let nodes = oc2222_nodes(&rt, sid)?;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt
+                    .read_chat_cas(&n.payload_cas)
+                    .content
+                    .starts_with(INTERRUPTED_NOTE_PREFIX))
+                .count(),
+            1,
+            "a note is added even with a damaged record"
+        );
+        assert!(!dir.join("pending-turn.json").exists());
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_does_not_guess_when_the_turn_slot_was_reused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tmp, ws, st) = oc2222_dirs("reused");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let sess = rt.handle_chat_session_create(&ChatSessionCreateReq::default())?;
+        let sid = parse_uuid16(&sess.session_id, "session_id")?;
+
+        // A different turn already holds slot 0 (different parent and CAS), as undo,
+        // redo, compaction or a branch can leave it.
+        let other_cas = rt.write_chat_cas(&StoredNodePayload {
+            role: "user".to_owned(),
+            content: "a different message".to_owned(),
+            model_id: None,
+            reasoning: None,
+        })?;
+        {
+            let db = rt.kernel_db.lock().map_err(|_| "kernel_db lock")?;
+            db.append_session_node(
+                *uuid::Uuid::now_v7().as_bytes(),
+                sid,
+                None,
+                0,
+                3,
+                false,
+                other_cas,
+                SystemClock.now_ns(),
+            )?;
+        }
+        setup_interrupted_turn(&rt, &st, &sess.session_id, "the lost question", 0, None)?;
+        rt.recover_interrupted_turns();
+
+        let nodes = oc2222_nodes(&rt, sid)?;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| rt.read_chat_cas(&n.payload_cas).content == "the lost question")
+                .count(),
+            0,
+            "must not place the question into a reused slot"
+        );
+        assert_eq!(
+            crate::cuj1::session_action_bucket(&st, &sess.session_id, false),
+            "failed"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_says_plainly_when_the_text_cannot_be_read() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (tmp, ws, st) = oc2222_dirs("noread");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let sess = rt.handle_chat_session_create(&ChatSessionCreateReq::default())?;
+        let sid = parse_uuid16(&sess.session_id, "session_id")?;
+
+        // Record points at a CAS digest that has no stored payload.
+        let now = SystemClock.now_ns();
+        rt.write_pending_turn_record(
+            &sess.session_id,
+            &PendingTurnRecord {
+                v: 1,
+                turn_id: "turn-1".to_owned(),
+                created_ns: now,
+                user_turn_index: 0,
+                parent_nid: String::new(),
+                user_cas: hex_encode(&[0x7bu8; 32]),
+                inbox_id: 0,
+            },
+        );
+        crate::cuj1::write_flag(
+            &crate::cuj1::cuj1_dir(&st, &sess.session_id).join("bucket"),
+            "active",
+        )?;
+        rt.recover_interrupted_turns();
+
+        let nodes = oc2222_nodes(&rt, sid)?;
+        let note = nodes
+            .iter()
+            .map(|n| rt.read_chat_cas(&n.payload_cas).content)
+            .find(|c| c.starts_with(INTERRUPTED_NOTE_PREFIX))
+            .unwrap_or_default();
+        assert!(
+            note.contains("could not read your message back"),
+            "note must say in plain words that the text could not be read: {note}"
+        );
+        assert!(
+            !note.contains("cas-payload-unavailable"),
+            "note must not show the internal marker"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_daemon_on_the_same_state_dir_cannot_start() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (tmp, ws, st) = oc2222_dirs("lock");
+        let _rt1 = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws.clone()))?;
+        // The first daemon holds the exclusive state-dir lock, so start-up recovery
+        // can never reset a turn that a live daemon owns.
+        let second = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws));
+        assert!(
+            matches!(second, Err(DaemonError::AlreadyRunning(_))),
+            "a second daemon on the same state dir must fail to start"
+        );
+        drop(second);
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_stays_fast_with_one_thousand_session_folders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tmp, ws, st) = oc2222_dirs("perf");
+        let rt = DaemonRuntime::open(DaemonConfig::zero_config(st.clone(), ws))?;
+        let root = st.join("cuj1");
+        fs::create_dir_all(&root)?;
+        for i in 0..1000u32 {
+            let d = root.join(format!("{:032x}", i));
+            fs::create_dir_all(&d)?;
+            crate::cuj1::write_flag(&d.join("bucket"), "ready")?;
+        }
+        let t0 = std::time::Instant::now();
+        rt.recover_interrupted_turns();
+        let ms = t0.elapsed().as_millis();
+        eprintln!("#2222 recover_interrupted_turns over 1000 folders: {ms} ms");
+        assert!(
+            ms < 2000,
+            "start-up recovery over 1000 session folders took {ms} ms"
+        );
+        let _ = fs::remove_dir_all(&tmp);
         Ok(())
     }
 
