@@ -46,6 +46,10 @@ pub struct Cuj1TurnOutput {
     /// The model that answered when the turn resolved the internal default to a
     /// real local model. `None` when the session model was used unchanged.
     pub resolved_model: Option<String>,
+    /// Steer texts the agent folded into this turn (#2125), in arrival order.
+    /// The caller records each as a user node and marks its inbox entry
+    /// delivered. Empty for a turn that folded no steer.
+    pub steers_ingested: Vec<String>,
 }
 
 fn validate_session_workspace_dir(raw: &str) -> Option<PathBuf> {
@@ -685,6 +689,21 @@ struct AgentRunJson {
     halted: bool,
     #[serde(default)]
     events: Vec<serde_json::Value>,
+}
+
+/// Returns each steer text the agent folded into the turn (#2125), in arrival
+/// order. The agent emits a `SteerIngested` event for each; the event is already
+/// on the run stream, so this adds no wire field.
+fn steers_from_events(events: &[serde_json::Value]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|ev| {
+            ev.get("SteerIngested")
+                .and_then(|s| s.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// Returns the last halt reason from the agent run events, if the turn halted.
@@ -2483,6 +2502,7 @@ impl DaemonRuntime {
                 streamed_live: false,
                 ttft_ms: 0,
                 resolved_model: None,
+                steers_ingested: Vec::new(),
             });
         }
 
@@ -2494,6 +2514,7 @@ impl DaemonRuntime {
                 streamed_live: false,
                 ttft_ms: 0,
                 resolved_model: None,
+                steers_ingested: Vec::new(),
             });
         };
         let airgap = env_flag_truthy("SRX_AIRGAP");
@@ -2525,6 +2546,7 @@ impl DaemonRuntime {
                             streamed_live: false,
                             ttft_ms: 0,
                             resolved_model: None,
+                            steers_ingested: Vec::new(),
                         });
                     }
                 }
@@ -2538,6 +2560,7 @@ impl DaemonRuntime {
                     streamed_live: false,
                     ttft_ms: 0,
                     resolved_model: None,
+                    steers_ingested: Vec::new(),
                 });
             }
         } else {
@@ -2548,6 +2571,7 @@ impl DaemonRuntime {
                 streamed_live: false,
                 ttft_ms: 0,
                 resolved_model: None,
+                steers_ingested: Vec::new(),
             });
         };
 
@@ -2594,6 +2618,7 @@ impl DaemonRuntime {
                             streamed_live: false,
                             ttft_ms: 0,
                             resolved_model: None,
+                            steers_ingested: Vec::new(),
                         });
                     }
                     crate::modellist::ModelListOutcome::Unavailable => {}
@@ -2850,6 +2875,7 @@ impl DaemonRuntime {
                     streamed_live: shown > 0,
                     ttft_ms: first_token_ms.unwrap_or(0),
                     resolved_model: resolved_model.clone(),
+                    steers_ingested: Vec::new(),
                 });
             }
         };
@@ -2883,6 +2909,11 @@ impl DaemonRuntime {
             halted: false,
             events: Vec::new(),
         });
+        // The agent reports each steer it folded into this turn as a SteerIngested
+        // event (#2125). The caller records each as a user node and marks its
+        // inbox entry delivered, so the folded message is in the history and not
+        // left queued.
+        let steers_ingested = steers_from_events(&parsed.events);
         // A model-call failure during the goal loop ends the run as a halt with a
         // transport reason. The note is a short, safe message; it never carries
         // the raw detail, which can hold a server body, an address, or a key.
@@ -3029,6 +3060,7 @@ impl DaemonRuntime {
                     streamed_live,
                     ttft_ms,
                     resolved_model: resolved_model.clone(),
+                    steers_ingested: steers_ingested.clone(),
                 });
             };
             if diff.iter().any(|b| !b.is_ascii_whitespace()) {
@@ -3048,6 +3080,7 @@ impl DaemonRuntime {
                         streamed_live,
                         ttft_ms,
                         resolved_model: resolved_model.clone(),
+                        steers_ingested: steers_ingested.clone(),
                     });
                 }
                 let protected_in_diff = protected_paths_in_diff(&diff);
@@ -3072,6 +3105,7 @@ impl DaemonRuntime {
                         streamed_live,
                         ttft_ms,
                         resolved_model: resolved_model.clone(),
+                        steers_ingested: steers_ingested.clone(),
                     });
                 }
                 let skip = dir.join("skip-verify").is_file();
@@ -3118,6 +3152,7 @@ impl DaemonRuntime {
                                 streamed_live,
                                 ttft_ms,
                                 resolved_model: resolved_model.clone(),
+                                steers_ingested: steers_ingested.clone(),
                             });
                         }
                     }
@@ -3178,6 +3213,7 @@ impl DaemonRuntime {
             streamed_live,
             ttft_ms,
             resolved_model,
+            steers_ingested,
         })
     }
 
