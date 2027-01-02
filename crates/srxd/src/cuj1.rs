@@ -1262,7 +1262,9 @@ fn resolve_cloud_model_for_provider(provider: &str, model_id: &str) -> (String, 
         _ => &[],
     };
     for prefix in prefixes {
-        if trimmed.len() > prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed.len() > prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             let stripped = &trimmed[prefix.len()..];
             return (stripped.to_owned(), Some(stripped.to_owned()));
         }
@@ -5311,6 +5313,39 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_cloud_model_does_not_split_a_unicode_model_id() {
+        // An ID without the provider prefix comes back unchanged, even when a
+        // multibyte character sits on the prefix-length byte boundary.
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("openai", "gpt-12éx"),
+            ("gpt-12éx".to_owned(), None)
+        );
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("gemini", "gemini😀"),
+            ("gemini😀".to_owned(), None)
+        );
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("anthropic", "anthropicé"),
+            ("anthropicé".to_owned(), None)
+        );
+        // A recognized ASCII prefix still strips, keeps a Unicode tail, and
+        // ignores case.
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("openai", "openai/génx"),
+            ("génx".to_owned(), Some("génx".to_owned()))
+        );
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("openai", "OpenAI/génx"),
+            ("génx".to_owned(), Some("génx".to_owned()))
+        );
+        // A short ID below the prefix length must not slice out of range.
+        assert_eq!(
+            super::resolve_cloud_model_for_provider("anthropic", "é"),
+            ("é".to_owned(), None)
+        );
     }
 
     #[test]
