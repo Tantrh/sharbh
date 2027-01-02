@@ -9194,11 +9194,34 @@ impl DaemonRuntime {
         out
     }
 
+    /// Collects vault-relative note paths for backlink rewrite and broken-link
+    /// count. The whole-vault scan stays at depth two with a case-sensitive
+    /// extension, exactly as before, so no file outside the note directories
+    /// enters the write scope. Inside the configured page and journal
+    /// directories it also reaches depth sixteen with a case-insensitive
+    /// extension, the same page set as the index.
     fn collect_vault_note_paths(root: &Path, out: &mut Vec<String>, prefix: &str, depth: u8) {
+        Self::collect_notes_walk(root, out, prefix, depth, 2, false);
+        if depth == 0 && prefix.is_empty() {
+            Self::collect_configured_note_paths(root, out);
+        }
+    }
+
+    /// Recursive note scan bounded by `max_depth` levels below `prefix`. With
+    /// `case_insensitive` the extension match follows the index rule. It keeps
+    /// the dotfile, `target`, `node_modules`, and symlink rules unchanged.
+    fn collect_notes_walk(
+        root: &Path,
+        out: &mut Vec<String>,
+        prefix: &str,
+        depth: u8,
+        max_depth: u8,
+        case_insensitive: bool,
+    ) {
         // The same limit as `DEFAULT_MAX_VAULT_FILES` in `srx-index`. A lower one leaves the links
         // of the other notes broken after a rename.
         const MAX_FILES: usize = 10_000;
-        if out.len() >= MAX_FILES || depth > 2 {
+        if out.len() >= MAX_FILES || depth > max_depth {
             return;
         }
         let dir = if prefix.is_empty() {
@@ -9232,11 +9255,56 @@ impl DaemonRuntime {
                 format!("{prefix}/{name}")
             };
             if meta.file_type().is_dir() {
-                Self::collect_vault_note_paths(root, out, &rel, depth.saturating_add(1));
-            } else if meta.file_type().is_file()
-                && (name.ends_with(".md") || name.ends_with(".org"))
-            {
-                out.push(rel);
+                Self::collect_notes_walk(
+                    root,
+                    out,
+                    &rel,
+                    depth.saturating_add(1),
+                    max_depth,
+                    case_insensitive,
+                );
+            } else if meta.file_type().is_file() {
+                let is_note = if case_insensitive {
+                    let lower = name.to_ascii_lowercase();
+                    lower.ends_with(".md") || lower.ends_with(".org")
+                } else {
+                    name.ends_with(".md") || name.ends_with(".org")
+                };
+                if is_note {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+
+    /// Adds deep notes (depth sixteen, case-insensitive) from the configured page
+    /// and journal directories, the same page set as the index. It skips a path
+    /// already present, so a file also reached by the shallow scan, or by both
+    /// directories when one holds the other or they are equal, is listed once.
+    fn collect_configured_note_paths(root: &Path, out: &mut Vec<String>) {
+        let (pages_dir, journals_dir) = Self::read_vault_note_dirs(root);
+        let mut seen: std::collections::HashSet<String> = out.iter().cloned().collect();
+        let mut dirs: Vec<String> = Vec::new();
+        for d in [pages_dir, journals_dir] {
+            // The index does not follow a directory that is a symlink, and `.` is not a
+            // directory for notes: it would put the whole vault in the scope.
+            let mut path = root.to_path_buf();
+            let real_dir = srx_policy::is_safe_vault_rel_path(&d)
+                && d.split('/').all(|seg| {
+                    path.push(seg);
+                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+                });
+            if real_dir && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+        for d in dirs {
+            let mut deep: Vec<String> = Vec::new();
+            Self::collect_notes_walk(root, &mut deep, &d, 0, 16, true);
+            for rel in deep {
+                if seen.insert(rel.clone()) {
+                    out.push(rel);
+                }
             }
         }
     }
@@ -9489,7 +9557,11 @@ impl DaemonRuntime {
         })
     }
 
-    fn read_vault_journals_dir(root_path: &Path) -> String {
+    /// Reads the configured page and journal directories from
+    /// `.srx/logseq.toml` `[outliner]`, with the same defaults as the index.
+    fn read_vault_note_dirs(root_path: &Path) -> (String, String) {
+        let mut pages = "pages".to_owned();
+        let mut journals = "journals".to_owned();
         let cfg_path = root_path.join(".srx").join("logseq.toml");
         if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
             && meta.file_type().is_file()
@@ -9506,22 +9578,29 @@ impl DaemonRuntime {
                     in_outliner = t == "[outliner]";
                     continue;
                 }
-                if in_outliner
-                    && let Some((k, v)) = t.split_once('=')
-                    && k.trim() == "journals_directory"
-                {
+                if in_outliner && let Some((k, v)) = t.split_once('=') {
+                    let key = k.trim();
                     let val = v.trim().trim_matches('"').trim_matches('\'').trim();
-                    if !val.is_empty()
+                    if key == "pages_directory" {
+                        if srx_policy::is_safe_vault_rel_path(val) {
+                            pages = val.to_owned();
+                        }
+                    } else if key == "journals_directory"
+                        && !val.is_empty()
                         && !val.contains("..")
                         && !val.contains('/')
                         && !val.contains('\\')
                     {
-                        return val.to_owned();
+                        journals = val.to_owned();
                     }
                 }
             }
         }
-        "journals".to_owned()
+        (pages, journals)
+    }
+
+    fn read_vault_journals_dir(root_path: &Path) -> String {
+        Self::read_vault_note_dirs(root_path).1
     }
 
     fn extract_page_title_header(text: &str, is_org: bool) -> Option<String> {
@@ -15388,6 +15467,109 @@ mod editor_broker_tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_vault_note_paths_scopes_deep_scan_to_configured_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "srxd-vault-walk-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pages/a/b"))
+            .unwrap_or_else(|e| panic!("mkdir pages: {e}"));
+        std::fs::create_dir_all(root.join("docs/x/y"))
+            .unwrap_or_else(|e| panic!("mkdir docs: {e}"));
+        std::fs::write(root.join("pages/old.md"), "- x\n").unwrap_or_else(|e| panic!("w: {e}"));
+        // Three levels deep inside pages: found (depth sixteen inside the dir).
+        std::fs::write(root.join("pages/a/b/ref.md"), "- [[Old]]\n")
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        // Mixed-case extension inside pages: found (index rule).
+        std::fs::write(root.join("pages/a/Upper.MD"), "- y\n").unwrap_or_else(|e| panic!("w: {e}"));
+        // Deep file outside a configured directory: not a note, must stay out of scope.
+        std::fs::write(root.join("docs/x/y/z.md"), "- [[Old]]\n")
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("pages/old.md"), root.join("pages/link.md"))
+            .unwrap_or_else(|e| panic!("symlink: {e}"));
+
+        let mut found: Vec<String> = Vec::new();
+        DaemonRuntime::collect_vault_note_paths(&root, &mut found, "", 0);
+
+        assert!(
+            found.iter().any(|p| p == "pages/a/b/ref.md"),
+            "nested page skipped: {found:?}"
+        );
+        assert!(
+            found.iter().any(|p| p == "pages/a/Upper.MD"),
+            "mixed-case extension skipped: {found:?}"
+        );
+        assert!(
+            !found.iter().any(|p| p == "docs/x/y/z.md"),
+            "deep file outside the note directories must stay out of scope: {found:?}"
+        );
+        #[cfg(unix)]
+        assert!(
+            !found.iter().any(|p| p == "pages/link.md"),
+            "symlink must be skipped: {found:?}"
+        );
+        let mut uniq = found.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), found.len(), "duplicate paths: {found:?}");
+
+        // A custom page directory from the config is honored.
+        let root2 = std::env::temp_dir().join(format!(
+            "srxd-vault-cfg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let _ = std::fs::remove_dir_all(&root2);
+        std::fs::create_dir_all(root2.join(".srx")).unwrap_or_else(|e| panic!("mkdir .srx: {e}"));
+        std::fs::create_dir_all(root2.join("mynotes/deep/more"))
+            .unwrap_or_else(|e| panic!("mkdir mynotes: {e}"));
+        std::fs::write(
+            root2.join(".srx/logseq.toml"),
+            "[outliner]\npages_directory = \"mynotes\"\n",
+        )
+        .unwrap_or_else(|e| panic!("w cfg: {e}"));
+        std::fs::write(root2.join("mynotes/deep/more/n.md"), "- [[Old]]\n")
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        let mut found2: Vec<String> = Vec::new();
+        DaemonRuntime::collect_vault_note_paths(&root2, &mut found2, "", 0);
+        assert!(
+            found2.iter().any(|p| p == "mynotes/deep/more/n.md"),
+            "custom page directory skipped: {found2:?}"
+        );
+
+        // `.` must not put the whole vault in the scope.
+        std::fs::create_dir_all(root2.join("docs/x/y")).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(root2.join("docs/x/y/z.md"), "- [[Old]]\n")
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        std::fs::write(
+            root2.join(".srx/logseq.toml"),
+            "[outliner]\npages_directory = \".\"\njournals_directory = \".\"\n",
+        )
+        .unwrap_or_else(|e| panic!("w cfg: {e}"));
+        let mut found3: Vec<String> = Vec::new();
+        DaemonRuntime::collect_vault_note_paths(&root2, &mut found3, "", 0);
+        assert!(found3.is_empty(), "the whole vault is in scope: {found3:?}");
+
+        // A page directory that is a symlink is not followed, as in the index.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root2.join(".srx/logseq.toml"))
+                .unwrap_or_else(|e| panic!("rm cfg: {e}"));
+            std::os::unix::fs::symlink(root.join("docs"), root2.join("pages"))
+                .unwrap_or_else(|e| panic!("symlink: {e}"));
+            let mut found4: Vec<String> = Vec::new();
+            DaemonRuntime::collect_vault_note_paths(&root2, &mut found4, "", 0);
+            assert!(found4.is_empty(), "followed a symlink: {found4:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     #[test]
