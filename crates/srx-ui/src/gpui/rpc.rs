@@ -2097,6 +2097,7 @@ impl SharbhDesktopView {
                     }
                     self.outliner.conflict_banner = None;
                     self.outliner.last_error = None;
+                    self.outliner.sync_vault_settings();
                     self.status_message = format!(
                         "Renamed to {} (updated {} backlink file(s))",
                         resp.new_rel_path, resp.updated_files
