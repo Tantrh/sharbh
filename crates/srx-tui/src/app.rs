@@ -1553,6 +1553,28 @@ impl TuiApp {
         }
     }
 
+    /// Returns the agent mode to send with a prompt: the strictest of the session
+    /// mode (`active_mode`) and the composer cycle mode. An already read-only
+    /// session mode is kept, `PlanOnly` tightens a write mode to read-only, and
+    /// `PairXp` never widens a read-only selection, so no combination grants more
+    /// rights than either one alone. The value is read when a prompt is sent, so a
+    /// running turn keeps its mode and a `Shift+Tab` change takes effect on the next
+    /// turn. `Manual` autonomy is not wired yet (issue #2185).
+    #[must_use]
+    pub fn effective_agent_mode(&self) -> String {
+        let active_read_only = matches!(
+            self.active_mode.trim().to_ascii_lowercase().as_str(),
+            "plan" | "explore"
+        );
+        if active_read_only {
+            self.active_mode.clone()
+        } else if self.composer.mode == ComposerCycleMode::PlanOnly {
+            "Plan".to_owned()
+        } else {
+            self.active_mode.clone()
+        }
+    }
+
     /// Toggles the active agent mode between `Build` and `Plan`.
     pub fn toggle_agent_mode(&mut self) -> &'static str {
         if self.active_mode.eq_ignore_ascii_case("Build") {
@@ -4381,5 +4403,67 @@ foreground = "#f0f0f8"
         assert!(rollup_lines
             .iter()
             .any(|l| l.contains("anthropic (claude_jsonl)") && l.contains("today=60/15")));
+    }
+}
+
+#[cfg(test)]
+mod plan_only_mode_tests {
+    use super::*;
+
+    fn read_only(mode: &str) -> bool {
+        matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "plan" | "explore"
+        )
+    }
+
+    // The mode sent with a prompt must be the strictest of the session mode and the
+    // composer cycle mode, and no combination may grant more rights than either one
+    // alone (issue #2185).
+    #[test]
+    fn effective_agent_mode_is_strictest_over_the_full_table() {
+        use ComposerCycleMode::{Manual, PairXp, PlanOnly};
+        let actives = ["Build", "Fast", "Teamwork", "Plan", "Explore"];
+        let composers = [Manual, PairXp, PlanOnly];
+        for active in actives {
+            for composer in composers {
+                let mut app = TuiApp::new();
+                app.active_mode = active.to_owned();
+                app.composer.mode = composer;
+                let eff = app.effective_agent_mode();
+                let label = format!("active={active} composer={composer:?} eff={eff}");
+
+                // Read-only exactly when the session mode is read-only or the composer is PlanOnly.
+                assert_eq!(
+                    read_only(&eff),
+                    read_only(active) || composer == PlanOnly,
+                    "{label}"
+                );
+                // A read-only session mode is never widened by any composer mode.
+                if read_only(active) {
+                    assert!(read_only(&eff), "{label}");
+                }
+                // PlanOnly always forces read-only.
+                if composer == PlanOnly {
+                    assert!(read_only(&eff), "{label}");
+                }
+                // A write session mode with PairXp or Manual passes through unchanged
+                // (Manual autonomy is not wired yet).
+                if !read_only(active) && composer != PlanOnly {
+                    assert_eq!(eff, active, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_only_blocks_then_pairxp_restores_for_the_next_prompt() {
+        let mut app = TuiApp::new();
+        app.active_mode = "Build".to_owned();
+        app.composer.mode = ComposerCycleMode::PlanOnly;
+        assert_eq!(app.effective_agent_mode(), "Plan");
+        // Shift+Tab back to a write mode gives write access on the next read.
+        app.composer.mode = ComposerCycleMode::PairXp;
+        assert_eq!(app.effective_agent_mode(), "Build");
     }
 }

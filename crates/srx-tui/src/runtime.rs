@@ -164,7 +164,7 @@ fn start_live_chat(
     let state_dir = bridge.state_dir().to_path_buf();
     let prompt = prompt.to_owned();
     let target = app.active_chat_session_id.clone();
-    let active_mode = app.active_mode.clone();
+    let active_mode = app.effective_agent_mode();
     let active_model = Some(app.active_model.clone());
     let live_repo_id = repo_id.clone();
     std::thread::spawn(move || {
@@ -1938,7 +1938,7 @@ pub fn handle_key_event(
                         &prompt,
                         srx_proto::InboxDeliveryMode::Steer,
                         false,
-                        &app.active_mode,
+                        &app.effective_agent_mode(),
                         Some(app.active_model.as_str()),
                         repo_id.as_deref(),
                     ) {
@@ -2995,7 +2995,7 @@ pub fn dispatch_submitted_line(
                     trimmed,
                     srx_proto::InboxDeliveryMode::Steer,
                     false,
-                    &app.active_mode,
+                    &app.effective_agent_mode(),
                     Some(app.active_model.as_str()),
                     repo_id.as_deref(),
                 ) {
@@ -3041,7 +3041,7 @@ pub fn dispatch_submitted_line(
                 &prompt,
                 srx_proto::InboxDeliveryMode::Steer,
                 false,
-                &mode,
+                &app.effective_agent_mode(),
                 Some(app.active_model.as_str()),
                 repo_id.as_deref(),
             ) {
@@ -6726,7 +6726,7 @@ pub fn dispatch_submitted_line(
                         &q,
                         srx_proto::InboxDeliveryMode::Steer,
                         true,
-                        &app.active_mode,
+                        &app.effective_agent_mode(),
                         Some(app.active_model.as_str()),
                         repo_id.as_deref(),
                     ) {
