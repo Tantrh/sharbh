@@ -1154,21 +1154,14 @@ fn render_chat(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, padding: Padding
     )
     .max(1);
     let lines = format_chat_lines(app);
-    let wrapped_rows: usize = lines
-        .iter()
-        .map(|l| {
-            let w = srx_kit::text::display_cell_width(&l.to_string());
-            w.max(1).div_ceil(inner_w)
-        })
-        .sum();
+    let widget = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // The paragraph wraps at words, so it can need more rows than its width in cells.
+    let wrapped_rows = widget.line_count(u16::try_from(inner_w).unwrap_or(u16::MAX));
     app.set_chat_metrics(wrapped_rows, inner_h, inner_w);
     let scroll_y = u16::try_from(app.chat_scroll_row()).unwrap_or(u16::MAX);
     let block = pane_block(TuiPane::ChatPty, app).padding(padding);
     let scrolled_up = app.chat_scrolled_up();
-    let widget = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
+    let widget = widget.block(block).scroll((scroll_y, 0));
     frame.render_widget(widget, area);
     // The scrollback hint sits on the pane's last row, right-aligned, so it shows in
     // every layout including the borderless Minimal default. The inset mirrors the
@@ -5490,6 +5483,17 @@ mod chat_indent_tests {
                     .collect::<String>()
             })
             .find(|r| r.contains(needle))
+    }
+
+    #[test]
+    fn chat_shows_the_end_of_a_long_reply_that_wraps_at_words() {
+        let words = "internationalization considerations notwithstanding straightforwardness ";
+        let mut app = TuiApp::new().with_layout_mode(LayoutMode::Minimal);
+        app.push_chat_line(&format!("{}FINALMARKER", words.repeat(40)));
+        assert!(
+            chat_row_with(&app, 80, 24, "FINALMARKER").is_some(),
+            "the last word of the reply must be on the screen"
+        );
     }
 
     #[test]
